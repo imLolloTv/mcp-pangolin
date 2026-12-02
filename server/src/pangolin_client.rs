@@ -10,11 +10,20 @@ use crate::swagger::build_url;
 use crate::types::HttpMethod;
 
 /// HTTP client for making Pangolin API calls
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PangolinClient {
     client: Client,
     base_url: String,
     api_key: String,
+}
+
+impl std::fmt::Debug for PangolinClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PangolinClient")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl PangolinClient {

@@ -193,11 +193,25 @@ impl PangolinService {
             desc.push_str(&format!(" (Tags: {})", endpoint.tags.join(", ")));
         }
 
+        let is_write = endpoint.method.is_write_operation();
+        let annotations = ToolAnnotations {
+            title: None,
+            read_only_hint: Some(!is_write),
+            destructive_hint: Some(endpoint.method == crate::types::HttpMethod::Delete),
+            idempotent_hint: Some(matches!(
+                endpoint.method,
+                crate::types::HttpMethod::Get
+                    | crate::types::HttpMethod::Put
+                    | crate::types::HttpMethod::Delete
+            )),
+            open_world_hint: Some(true),
+        };
+
         Tool {
             name: Cow::Owned(endpoint.name.clone()),
             description: Some(Cow::Owned(desc)),
             input_schema: Arc::new(schema),
-            annotations: None,
+            annotations: Some(annotations),
             icons: None,
             meta: None,
             output_schema: None,
