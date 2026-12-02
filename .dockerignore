@@ -1,0 +1,12 @@
+.git
+.github
+target
+**/target
+.env
+.env.*
+!.env.example
+*.log
+assets
+README.md
+docker-compose*.yml
+.DS_Store

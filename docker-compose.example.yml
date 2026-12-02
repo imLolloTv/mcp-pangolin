@@ -1,0 +1,68 @@
+# ==============================================================================
+# Example Docker Compose — Internal mcp-pangolin backend + nloreee-mcp hub
+#
+# Architecture:
+#   MCP Client -> https://mcp.nloreee.it/mcp -> nloreee-mcp -> http://mcp-pangolin:8080/mcp -> Pangolin API
+#
+# IMPORTANT:
+# - mcp-pangolin publishes NO host ports and has NO public Pangolin Resource.
+# - Both services communicate over the shared private Docker network `pangolin`.
+# - nloreee-mcp handles temporary unavailability of mcp-pangolin gracefully without
+#   relying solely on `depends_on`.
+# ==============================================================================
+
+services:
+  mcp-pangolin:
+    image: ghcr.io/imlollotv/mcp-pangolin:latest
+    container_name: mcp-pangolin
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    env_file:
+      - .env
+    environment:
+      MCP_TRANSPORT: http
+      MCP_HOST: 0.0.0.0
+      MCP_PORT: 8080
+      MCP_ENDPOINT: /mcp
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN}
+      RUST_LOG: ${RUST_LOG:-info}
+      PANGOLIN_BASE_URL: ${PANGOLIN_BASE_URL}
+      PANGOLIN_API_KEY: ${PANGOLIN_API_KEY}
+      PANGOLIN_READ_ONLY: ${PANGOLIN_READ_ONLY:-true}
+      PANGOLIN_OPENAPI_FILE: /config/pangolin-openapi.json
+    volumes:
+      - ./config/pangolin-openapi.json:/config/pangolin-openapi.json:ro
+    networks:
+      - pangolin
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/mcp-pangolin", "--healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Example reference showing how nloreee-mcp connects to mcp-pangolin
+  # (in production, adapt your existing nloreee-mcp docker-compose.yml):
+  # nloreee-mcp:
+  #   image: ghcr.io/imlollotv/nloreee-mcp:latest
+  #   container_name: nloreee-mcp
+  #   restart: unless-stopped
+  #   environment:
+  #     PANGOLIN_MCP_URL: http://mcp-pangolin:8080/mcp
+  #     PANGOLIN_MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN}
+  #   networks:
+  #     - pangolin
+
+networks:
+  pangolin:
+    driver: bridge
+    external: true

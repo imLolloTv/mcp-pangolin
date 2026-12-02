@@ -368,7 +368,7 @@ The MCP server generates tools based on the Pangolin OpenAPI specification. Belo
 ## CLI Reference
 
 ```
-mcp-pangolin [OPTIONS] --api-key <API_KEY> --base-url <BASE_URL>
+mcp-pangolin [OPTIONS]
 
 Options:
   -o, --openapi <OPENAPI>        Path to OpenAPI/Swagger JSON specification file
@@ -386,9 +386,129 @@ Options:
   -r, --read-only                Enable read-only mode (only GET operations)
                                  [env: PANGOLIN_READ_ONLY]
 
+      --transport <TRANSPORT>    MCP transport: 'stdio' (default) or 'http'
+                                 [env: MCP_TRANSPORT]
+
+      --host <HOST>              HTTP listen address (default: 127.0.0.1)
+                                 [env: MCP_HOST]
+
+      --port <PORT>              HTTP listen port (default: 8080)
+                                 [env: MCP_PORT]
+
+      --endpoint <ENDPOINT>      HTTP MCP endpoint path (default: /mcp)
+                                 [env: MCP_ENDPOINT]
+
+      --auth-token <TOKEN>       Optional Bearer token protecting the HTTP MCP endpoint
+                                 [env: MCP_AUTH_TOKEN]
+
+      --stateless                Disable stateful MCP sessions in HTTP mode
+                                 [env: MCP_STATELESS]
+
+      --healthcheck              Probe http://127.0.0.1:<port>/health and exit
   -h, --help                     Print help
   -V, --version                  Print version
 ```
+
+---
+
+## Transports: STDIO & Streamable HTTP
+
+> **Architecture Note:** `mcp-pangolin` is a **specialized internal MCP backend**, **not** a public MCP server. In production, [`nloreee-mcp`](https://github.com/imLolloTv/nloreee-mcp) is the single public MCP entry point (`https://mcp.nloreee.it/mcp`) and connects to `mcp-pangolin` over a private Docker network:
+>
+> ```
+> MCP Client -> https://mcp.nloreee.it/mcp -> nloreee-mcp -> http://mcp-pangolin:8080/mcp -> Pangolin API
+> ```
+
+### Local STDIO Mode (CLI / Debugging)
+
+STDIO remains the default transport when running locally:
+
+```bash
+PANGOLIN_OPENAPI_FILE=./pangolin-openapi.json \
+PANGOLIN_BASE_URL=https://api.example.com/v1 \
+PANGOLIN_API_KEY=your-pangolin-api-key \
+PANGOLIN_READ_ONLY=true \
+./target/release/mcp-pangolin --transport stdio
+```
+
+### Streamable HTTP Mode (Docker / Backend Integration)
+
+```bash
+MCP_TRANSPORT=http \
+MCP_HOST=127.0.0.1 \
+MCP_PORT=8080 \
+MCP_ENDPOINT=/mcp \
+MCP_AUTH_TOKEN=your-internal-bearer-token \
+RUST_LOG=info \
+PANGOLIN_OPENAPI_FILE=./pangolin-openapi.json \
+PANGOLIN_BASE_URL=https://api.example.com/v1 \
+PANGOLIN_API_KEY=your-pangolin-api-key \
+PANGOLIN_READ_ONLY=true \
+./target/release/mcp-pangolin
+```
+
+Endpoints exposed in HTTP mode:
+- `POST/GET/DELETE <MCP_ENDPOINT>` (default `/mcp`): MCP Streamable HTTP endpoint (stateful sessions via `Mcp-Session-Id`, protected by `Authorization: Bearer <MCP_AUTH_TOKEN>` when configured).
+- `GET /health`: Minimal unauthenticated healthcheck (`{"status":"ok","service":"mcp-pangolin","version":"..."}`), exposing no secrets or backend URLs.
+
+---
+
+## Docker & GHCR Deployment
+
+### Pull Pre-Built Multi-Arch Image (`linux/amd64`, `linux/arm64`)
+
+Images are built and published automatically to GitHub Container Registry via `.github/workflows/docker-publish.yml`:
+
+```bash
+docker pull ghcr.io/imlollotv/mcp-pangolin:latest
+```
+
+Available tags:
+- `latest` (on `main`)
+- `main` / branch name
+- Git version tags (`v*`, semver `X.Y.Z` and `X.Y`)
+- Immutable commit SHA (`sha-<7chars>`)
+
+### Build Locally
+
+```bash
+docker build -t mcp-pangolin:local .
+```
+
+The multi-stage [Dockerfile](Dockerfile) compiles with `rust:1-bookworm` and produces a minimal `debian:bookworm-slim` runtime image running as non-root user `10001:10001`, with `ca-certificates`, `libssl3`, `PANGOLIN_READ_ONLY=true` by default, and a built-in `HEALTHCHECK` (`mcp-pangolin --healthcheck`).
+
+### Environment Variables
+
+Copy `.env.example` to `.env` and fill in your values (never commit `.env`):
+
+| Variable | Default (CLI / Docker) | Description |
+|----------|------------------------|-------------|
+| `MCP_TRANSPORT` | `stdio` / `http` | Transport mode (`stdio` or `http`) |
+| `MCP_HOST` | `127.0.0.1` / `0.0.0.0` | HTTP bind address |
+| `MCP_PORT` | `8080` | HTTP listen port |
+| `MCP_ENDPOINT` | `/mcp` | Streamable HTTP MCP path |
+| `MCP_AUTH_TOKEN` | *(empty)* | Internal Bearer token required on `/mcp` (recommended) |
+| `MCP_STATELESS` | `false` | Set `true` to disable stateful `Mcp-Session-Id` sessions |
+| `RUST_LOG` | `info` | Tracing log level (always written to `stderr`) |
+| `PANGOLIN_BASE_URL` | *(required)* | Pangolin Integration API base URL (e.g. `https://api.example.com/v1`) |
+| `PANGOLIN_API_KEY` | *(required)* | Pangolin Integration API key (kept strictly server-side) |
+| `PANGOLIN_READ_ONLY` | `false` / `true` | Restrict to `GET` operations only (`true` in Docker by default) |
+| `PANGOLIN_OPENAPI_FILE` | *(optional)* | Path to Pangolin OpenAPI JSON file |
+| `PANGOLIN_OPENAPI_JSON` | *(optional)* | Inline OpenAPI JSON string (alternative to file) |
+
+### Integration with `nloreee-mcp` (Docker Compose)
+
+See [docker-compose.example.yml](docker-compose.example.yml) for a hardened Compose configuration (`read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, no published host ports, shared external `pangolin` Docker network).
+
+1. Start `mcp-pangolin` attached to the private `pangolin` Docker network (do **not** publish host ports and do **not** create a public Pangolin Resource for it).
+2. In `nloreee-mcp`'s `.env`, configure:
+   ```env
+   PANGOLIN_MCP_URL=http://mcp-pangolin:8080/mcp
+   PANGOLIN_MCP_AUTH_TOKEN=<same value as MCP_AUTH_TOKEN in mcp-pangolin>
+   ```
+3. `nloreee-mcp` will dynamically discover tools from `mcp-pangolin`, expose them under the `pangolin_` prefix (module `pangolin`), enforce per-client RBAC & read/write permissions, and gracefully handle temporary unavailability.
+
+---
 
 ## Development
 
@@ -396,27 +516,12 @@ Options:
 # Build debug version
 cargo build
 
-# Run tests
+# Run all tests (unit, read-only mode, Streamable HTTP transport)
 cargo test
 
-# Run with logging
-RUST_LOG=debug ./target/debug/mcp-pangolin \
-  --openapi pangolin-api.json \
-  --api-key YOUR_KEY \
-  --base-url https://api.example.com/v1
-```
-
-### Running Tests
-
-```bash
-# Run all tests
-cargo test
-
-# Run read-only mode tests specifically
-cargo test --test read_only_mode
-
-# Run tests with output
-cargo test -- --nocapture
+# Lint and formatting checks
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
 ```
 
 ## Troubleshooting
@@ -424,34 +529,34 @@ cargo test -- --nocapture
 ### "No tools available"
 
 1. Make sure your OpenAPI specification file is valid JSON
-2. Check that the file path is correct
-3. Try using absolute paths for the `--openapi` argument
+2. Check that the file path is correct (in Docker, verify the bind mount `/config/pangolin-openapi.json:ro`)
+3. Check container logs (`docker logs mcp-pangolin`)
 
 ### "401 Unauthorized" errors
 
-1. Verify your API key is correct
-2. Check that the API key has sufficient permissions
-3. Ensure the API key is being passed correctly (via `--api-key` or `PANGOLIN_API_KEY` env var)
+- **Between `nloreee-mcp` and `mcp-pangolin`**: verify `PANGOLIN_MCP_AUTH_TOKEN` in `nloreee-mcp` matches `MCP_AUTH_TOKEN` in `mcp-pangolin`.
+- **Between `mcp-pangolin` and Pangolin API**: verify `PANGOLIN_API_KEY` is valid and has the required permissions on your Pangolin instance.
 
 ### "Connection refused" or timeouts
 
-1. Verify your Pangolin instance is accessible
-2. Check for firewalls or VPN requirements
-3. Ensure the `--base-url` includes the correct protocol (https://) and API version path (/v1)
+1. Verify both `nloreee-mcp` and `mcp-pangolin` are attached to the same Docker network (`pangolin`)
+2. Verify `PANGOLIN_MCP_URL=http://mcp-pangolin:8080/mcp` matches the container/service name and `MCP_PORT` / `MCP_ENDPOINT`
+3. Verify `PANGOLIN_BASE_URL` includes the correct protocol and API version path (`/v1`)
 
 ### Write operations blocked
 
-If you're seeing "Write operation not allowed in read-only mode":
+If you're seeing `"Write operation '...' is not allowed in read-only mode"`:
 
-1. Check if `PANGOLIN_READ_ONLY` environment variable is set to `true`
-2. Remove the `--read-only` flag if you need write access
-3. Verify your API key has write permissions on the Pangolin instance
+1. Docker containers default to `PANGOLIN_READ_ONLY=true` for safety
+2. Explicitly set `PANGOLIN_READ_ONLY=false` only if you intend to enable write endpoints
+3. Remember that `nloreee-mcp` also enforces per-client `canWrite` permissions independently
 
 ## Security Considerations
 
-- **Read-Only Mode**: Use `PANGOLIN_READ_ONLY=true` in production environments where AI assistants should only have read access
-- **API Key Security**: Never commit API keys to version control. Use environment variables or secret management solutions
-- **Network Security**: Always use HTTPS for the base URL
+- **Single Public Entry Point**: Never expose `mcp-pangolin` directly to the internet or create a public Pangolin Resource for it. All external MCP traffic must go through `nloreee-mcp` (`https://mcp.nloreee.it/mcp`).
+- **Separate Credentials**: `MCP_AUTH_TOKEN` protects the internal `nloreee-mcp -> mcp-pangolin` link; `PANGOLIN_API_KEY` authenticates `mcp-pangolin -> Pangolin API`. Never reuse the same token for both, and `PANGOLIN_API_KEY` is never exposed to MCP clients or logs.
+- **Read-Only by Default**: Keep `PANGOLIN_READ_ONLY=true` unless write operations are explicitly required.
+- **Container Hardening**: Run as non-root (`10001:10001`), with `read_only: true`, `cap_drop: [ALL]`, and `no-new-privileges:true`.
 
 ## Contributing
 
