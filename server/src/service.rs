@@ -2,7 +2,7 @@
 
 use crate::pangolin_client::PangolinClient;
 use crate::swagger::SwaggerSpec;
-use crate::types::PangolinEndpoint;
+use crate::types::{PangolinEndpoint, ParameterType, PropertySchema};
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::*;
 use rmcp::service::{RequestContext, RoleServer};
@@ -134,28 +134,10 @@ impl PangolinService {
         // Add request body properties
         if let Some(ref body) = endpoint.request_body {
             for (name, prop) in &body.properties {
-                let mut schema_prop = serde_json::Map::new();
-                schema_prop.insert(
-                    "type".to_string(),
-                    serde_json::Value::String(prop.param_type.to_json_schema_type().to_string()),
+                properties.insert(
+                    name.clone(),
+                    serde_json::Value::Object(property_schema_to_json(prop)),
                 );
-                if let Some(ref desc) = prop.description {
-                    schema_prop.insert(
-                        "description".to_string(),
-                        serde_json::Value::String(desc.clone()),
-                    );
-                }
-                if let Some(ref default) = prop.default_value {
-                    schema_prop.insert("default".to_string(), default.clone());
-                }
-                if let Some(ref enum_vals) = prop.enum_values {
-                    let enum_arr: Vec<serde_json::Value> = enum_vals
-                        .iter()
-                        .map(|s| serde_json::Value::String(s.clone()))
-                        .collect();
-                    schema_prop.insert("enum".to_string(), serde_json::Value::Array(enum_arr));
-                }
-                properties.insert(name.clone(), serde_json::Value::Object(schema_prop));
             }
 
             // Add required fields from body
@@ -383,6 +365,67 @@ impl ServerHandler for PangolinService {
     }
 }
 
+/// Recursively convert a `PropertySchema` into a valid JSON Schema object.
+/// Ensures array schemas always declare `items`, nested objects preserve `properties`,
+/// and enum values retain their original JSON types.
+fn property_schema_to_json(prop: &PropertySchema) -> serde_json::Map<String, serde_json::Value> {
+    let mut schema_prop = serde_json::Map::new();
+    schema_prop.insert(
+        "type".to_string(),
+        serde_json::Value::String(prop.param_type.to_json_schema_type().to_string()),
+    );
+    if let Some(ref desc) = prop.description {
+        schema_prop.insert(
+            "description".to_string(),
+            serde_json::Value::String(desc.clone()),
+        );
+    }
+    if let Some(ref default) = prop.default_value {
+        schema_prop.insert("default".to_string(), default.clone());
+    }
+    if let Some(ref enum_vals) = prop.enum_values {
+        schema_prop.insert(
+            "enum".to_string(),
+            serde_json::Value::Array(enum_vals.clone()),
+        );
+    }
+    if prop.param_type == ParameterType::Array {
+        let items_schema = match &prop.items {
+            Some(item_prop) => serde_json::Value::Object(property_schema_to_json(item_prop)),
+            None => serde_json::Value::Object(serde_json::Map::new()),
+        };
+        schema_prop.insert("items".to_string(), items_schema);
+    }
+    if prop.param_type == ParameterType::Object {
+        if let Some(ref nested_props) = prop.properties {
+            let mut nested_map = serde_json::Map::new();
+            for (k, v) in nested_props {
+                nested_map.insert(
+                    k.clone(),
+                    serde_json::Value::Object(property_schema_to_json(v)),
+                );
+            }
+            schema_prop.insert(
+                "properties".to_string(),
+                serde_json::Value::Object(nested_map),
+            );
+        }
+        if let Some(ref req) = prop.required {
+            if !req.is_empty() {
+                schema_prop.insert(
+                    "required".to_string(),
+                    serde_json::Value::Array(
+                        req.iter()
+                            .map(|r| serde_json::Value::String(r.clone()))
+                            .collect(),
+                    ),
+                );
+            }
+        }
+    }
+    schema_prop
+}
+
 /// Convert a JSON value to a string for URL parameters
 fn value_to_string(value: &serde_json::Value) -> String {
     match value {
@@ -391,5 +434,83 @@ fn value_to_string(value: &serde_json::Value) -> String {
         serde_json::Value::Bool(b) => b.to_string(),
         serde_json::Value::Null => String::new(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_endpoint_to_mcp_emits_array_items_and_typed_enums() {
+        let raw = r#"{
+            "openapi": "3.0.0",
+            "info": { "title": "Test", "version": "1.0.0" },
+            "paths": {
+                "/org/{orgId}/rules": {
+                    "put": {
+                        "description": "Create rules",
+                        "parameters": [
+                            { "name": "orgId", "in": "path", "required": true, "schema": { "type": "string" } }
+                        ],
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "tags": {
+                                                "type": "array",
+                                                "items": { "type": "string" }
+                                            },
+                                            "untypedList": {
+                                                "type": "array"
+                                            },
+                                            "port": {
+                                                "type": "integer",
+                                                "enum": [80, 443]
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }"#;
+
+        let spec = SwaggerSpec::from_json(raw).expect("valid spec");
+        let service = PangolinService::new(
+            spec,
+            "key".to_string(),
+            "https://api.example.com/v1".to_string(),
+            false,
+        )
+        .expect("service");
+
+        let endpoint = service.get_available_endpoints()[0];
+        let tool = service.endpoint_to_mcp(endpoint);
+        let props = tool
+            .input_schema
+            .get("properties")
+            .and_then(|v| v.as_object())
+            .expect("properties");
+
+        assert_eq!(
+            props
+                .get("tags")
+                .and_then(|v| v.get("items"))
+                .and_then(|v| v.get("type")),
+            Some(&serde_json::json!("string"))
+        );
+        assert!(props
+            .get("untypedList")
+            .and_then(|v| v.get("items"))
+            .is_some());
+        assert_eq!(
+            props.get("port").and_then(|v| v.get("enum")),
+            Some(&serde_json::json!([80, 443]))
+        );
     }
 }

@@ -113,7 +113,7 @@ pub struct PropertySchema {
     pub param_type: ParameterType,
     pub description: Option<String>,
     pub default_value: Option<serde_json::Value>,
-    pub enum_values: Option<Vec<String>>,
+    pub enum_values: Option<Vec<serde_json::Value>>,
     pub nullable: bool,
     pub min_length: Option<i64>,
     pub max_length: Option<i64>,
@@ -121,4 +121,6 @@ pub struct PropertySchema {
     pub maximum: Option<f64>,
     pub pattern: Option<String>,
     pub items: Option<Box<PropertySchema>>,
+    pub properties: Option<HashMap<String, PropertySchema>>,
+    pub required: Option<Vec<String>>,
 }

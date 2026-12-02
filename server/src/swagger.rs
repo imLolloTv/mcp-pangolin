@@ -14,12 +14,37 @@ use crate::types::{
     RequestBodySchema,
 };
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
+/// Deserializes OpenAPI `type`, supporting 3.0 string (`"string"`), 3.1 array (`["string", "null"]`), or `null`.
+fn deserialize_schema_type<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::String(s)) => Some(s),
+        Some(serde_json::Value::Array(arr)) => arr
+            .into_iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .find(|t| t != "null"),
+        _ => None,
+    })
+}
+
 /// Root OpenAPI specification structure
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwaggerSpec {
     pub openapi: String,
     pub info: SwaggerInfo,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub servers: Vec<SwaggerServer>,
     pub paths: IndexMap<String, PathItem>,
     #[serde(default)]
@@ -43,6 +68,8 @@ pub struct SwaggerServer {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PathItem {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub parameters: Vec<Parameter>,
     #[serde(default)]
     pub get: Option<Operation>,
     #[serde(default)]
@@ -62,15 +89,15 @@ pub struct Operation {
     pub description: Option<String>,
     #[serde(default)]
     pub summary: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub tags: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub parameters: Vec<Parameter>,
     #[serde(default)]
     pub request_body: Option<RequestBody>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub security: Vec<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub responses: IndexMap<String, serde_json::Value>,
 }
 
@@ -79,7 +106,7 @@ pub struct Parameter {
     pub name: String,
     #[serde(rename = "in")]
     pub location: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub required: bool,
     #[serde(default)]
     pub description: Option<String>,
@@ -89,21 +116,21 @@ pub struct Parameter {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParameterSchema {
-    #[serde(rename = "type")]
+    #[serde(default, rename = "type", deserialize_with = "deserialize_schema_type")]
     pub schema_type: Option<String>,
     #[serde(default)]
     pub format: Option<String>,
     #[serde(default)]
     pub default: Option<serde_json::Value>,
     #[serde(default, rename = "enum")]
-    pub enum_values: Option<Vec<String>>,
+    pub enum_values: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestBody {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub required: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub content: HashMap<String, MediaType>,
 }
 
@@ -116,14 +143,14 @@ pub struct MediaType {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Schema {
-    #[serde(rename = "type")]
+    #[serde(default, rename = "type", deserialize_with = "deserialize_schema_type")]
     pub schema_type: Option<String>,
     #[serde(default)]
     pub properties: Option<HashMap<String, SchemaProperty>>,
     #[serde(default)]
     pub required: Option<Vec<String>>,
     #[serde(default)]
-    pub additional_properties: Option<bool>,
+    pub additional_properties: Option<serde_json::Value>,
     #[serde(default)]
     pub items: Option<Box<SchemaProperty>>,
     #[serde(default, rename = "allOf")]
@@ -137,7 +164,7 @@ pub struct Schema {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SchemaProperty {
-    #[serde(rename = "type")]
+    #[serde(default, rename = "type", deserialize_with = "deserialize_schema_type")]
     pub schema_type: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
@@ -146,7 +173,7 @@ pub struct SchemaProperty {
     #[serde(default)]
     pub default: Option<serde_json::Value>,
     #[serde(default, rename = "enum")]
-    pub enum_values: Option<Vec<String>>,
+    pub enum_values: Option<Vec<serde_json::Value>>,
     #[serde(default)]
     pub nullable: Option<bool>,
     #[serde(default)]
@@ -158,7 +185,7 @@ pub struct SchemaProperty {
     #[serde(default)]
     pub maximum: Option<f64>,
     #[serde(default)]
-    pub exclusive_minimum: Option<bool>,
+    pub exclusive_minimum: Option<serde_json::Value>,
     #[serde(default)]
     pub pattern: Option<String>,
     #[serde(default)]
@@ -213,29 +240,40 @@ impl SwaggerSpec {
         let mut endpoints = Vec::new();
 
         for (path, path_item) in &self.paths {
+            let path_level_params = &path_item.parameters;
             // Process each HTTP method
             if let Some(op) = &path_item.get {
-                if let Some(endpoint) = self.create_endpoint(path, HttpMethod::Get, op) {
+                if let Some(endpoint) =
+                    self.create_endpoint(path, HttpMethod::Get, path_level_params, op)
+                {
                     endpoints.push(endpoint);
                 }
             }
             if let Some(op) = &path_item.post {
-                if let Some(endpoint) = self.create_endpoint(path, HttpMethod::Post, op) {
+                if let Some(endpoint) =
+                    self.create_endpoint(path, HttpMethod::Post, path_level_params, op)
+                {
                     endpoints.push(endpoint);
                 }
             }
             if let Some(op) = &path_item.put {
-                if let Some(endpoint) = self.create_endpoint(path, HttpMethod::Put, op) {
+                if let Some(endpoint) =
+                    self.create_endpoint(path, HttpMethod::Put, path_level_params, op)
+                {
                     endpoints.push(endpoint);
                 }
             }
             if let Some(op) = &path_item.delete {
-                if let Some(endpoint) = self.create_endpoint(path, HttpMethod::Delete, op) {
+                if let Some(endpoint) =
+                    self.create_endpoint(path, HttpMethod::Delete, path_level_params, op)
+                {
                     endpoints.push(endpoint);
                 }
             }
             if let Some(op) = &path_item.patch {
-                if let Some(endpoint) = self.create_endpoint(path, HttpMethod::Patch, op) {
+                if let Some(endpoint) =
+                    self.create_endpoint(path, HttpMethod::Patch, path_level_params, op)
+                {
                     endpoints.push(endpoint);
                 }
             }
@@ -248,6 +286,7 @@ impl SwaggerSpec {
         &self,
         path: &str,
         method: HttpMethod,
+        path_level_params: &[Parameter],
         operation: &Operation,
     ) -> Option<PangolinEndpoint> {
         // Generate tool name from path and method
@@ -260,16 +299,42 @@ impl SwaggerSpec {
             .or_else(|| operation.summary.clone())
             .unwrap_or_else(|| format!("{} {}", method.as_str(), path));
 
+        // Merge path-level and operation-level parameters (operation overrides path-level)
+        let mut merged_params: Vec<&Parameter> = Vec::new();
+        for p in path_level_params {
+            if !operation
+                .parameters
+                .iter()
+                .any(|op_p| op_p.name == p.name && op_p.location == p.location)
+            {
+                merged_params.push(p);
+            }
+        }
+        merged_params.extend(operation.parameters.iter());
+
         // Extract path and query parameters
         let mut path_params = Vec::new();
         let mut query_params = Vec::new();
 
-        for param in &operation.parameters {
+        for param in merged_params {
             let endpoint_param = convert_parameter(param);
             match param.location.as_str() {
                 "path" => path_params.push(endpoint_param),
                 "query" => query_params.push(endpoint_param),
                 _ => {}
+            }
+        }
+
+        // Ensure every `{param}` placeholder in the path template is present in path_params
+        for placeholder in extract_path_params(path) {
+            if !path_params.iter().any(|p| p.name == placeholder) {
+                path_params.push(EndpointParameter {
+                    name: placeholder,
+                    param_type: ParameterType::String,
+                    required: true,
+                    description: None,
+                    default_value: None,
+                });
             }
         }
 
@@ -292,6 +357,20 @@ impl SwaggerSpec {
     }
 }
 
+/// Maximum tool name length generated by `mcp-pangolin` so standalone MCP clients
+/// (Claude, ChatGPT, Cursor, etc. with a 64-char API cap) can always register tools.
+const MAX_TOOL_NAME_LEN: usize = 52;
+
+/// Deterministic 32-bit FNV-1a hash formatted as 6 lowercase hex characters.
+fn short_stable_hash(input: &str) -> String {
+    let mut hash: u32 = 0x811c9dc5;
+    for byte in input.as_bytes() {
+        hash ^= *byte as u32;
+        hash = hash.wrapping_mul(0x01000193);
+    }
+    format!("{:06x}", hash & 0x00ff_ffff)
+}
+
 /// Generate a tool name from path and method
 fn generate_tool_name(path: &str, method: HttpMethod) -> String {
     // Remove leading slash and replace special chars
@@ -300,6 +379,12 @@ fn generate_tool_name(path: &str, method: HttpMethod) -> String {
     // Replace path parameters like {orgId} with their names
     let param_re = Regex::new(r"\{([^}]+)\}").unwrap();
     let name_with_params = param_re.replace_all(&clean_path, "by_$1");
+
+    // Sanitize to [a-zA-Z0-9_-]
+    let invalid_re = Regex::new(r"[^a-zA-Z0-9_-]+").unwrap();
+    let sanitized = invalid_re.replace_all(&name_with_params, "_");
+    let collapsed = Regex::new(r"_+").unwrap().replace_all(&sanitized, "_");
+    let trimmed = collapsed.trim_matches('_');
 
     // Add method prefix for non-GET methods
     let method_prefix = match method {
@@ -311,11 +396,43 @@ fn generate_tool_name(path: &str, method: HttpMethod) -> String {
     };
 
     // Handle special case for root path
-    if name_with_params.is_empty() {
+    if trimmed.is_empty() {
         return format!("{}health_check", method_prefix);
     }
 
-    format!("{}{}", method_prefix, name_with_params)
+    let full = format!("{}{}", method_prefix, trimmed);
+    if full.len() <= MAX_TOOL_NAME_LEN {
+        return full;
+    }
+
+    let suffix = format!(
+        "_{}",
+        short_stable_hash(&format!("{}:{}", method.as_str(), path))
+    );
+    let budget = MAX_TOOL_NAME_LEN.saturating_sub(suffix.len());
+
+    // Compact verbose `_by_<param>` segments first for readability
+    let by_re = Regex::new(r"_by_[a-zA-Z0-9]+").unwrap();
+    let compacted_raw = by_re.replace_all(&full, "");
+    let compacted = Regex::new(r"_+")
+        .unwrap()
+        .replace_all(&compacted_raw, "_")
+        .trim_matches('_')
+        .to_string();
+
+    let source = if compacted.is_empty() {
+        full.as_str()
+    } else {
+        compacted.as_str()
+    };
+    let base = source
+        .chars()
+        .take(budget)
+        .collect::<String>()
+        .trim_end_matches(['_', '-'])
+        .to_string();
+
+    format!("{}{}", base, suffix)
 }
 
 /// Convert OpenAPI parameter to our EndpointParameter type
@@ -416,24 +533,51 @@ fn convert_schema_property(name: &str, prop: &SchemaProperty) -> PropertySchema 
         .as_ref()
         .map(|i| Box::new(convert_schema_property("item", i)));
 
+    let properties = prop.properties.as_ref().map(|props| {
+        props
+            .iter()
+            .map(|(k, v)| (k.clone(), convert_schema_property(k, v)))
+            .collect()
+    });
+
+    let mut has_null_enum = false;
+    let enum_values = prop.enum_values.as_ref().and_then(|vals| {
+        let converted: Vec<serde_json::Value> = vals
+            .iter()
+            .filter_map(|v| match v {
+                serde_json::Value::Null => {
+                    has_null_enum = true;
+                    None
+                }
+                other => Some(other.clone()),
+            })
+            .collect();
+        if converted.is_empty() {
+            None
+        } else {
+            Some(converted)
+        }
+    });
+
     PropertySchema {
         name: name.to_string(),
         param_type,
         description: prop.description.clone(),
         default_value: prop.default.clone(),
-        enum_values: prop.enum_values.clone(),
-        nullable: prop.nullable.unwrap_or(false),
+        enum_values,
+        nullable: prop.nullable.unwrap_or(false) || has_null_enum,
         min_length: prop.min_length,
         max_length: prop.max_length,
         minimum: prop.minimum,
         maximum: prop.maximum,
         pattern: prop.pattern.clone(),
         items,
+        properties,
+        required: prop.required.clone(),
     }
 }
 
 /// Extract path parameters from a path template
-#[allow(dead_code)]
 fn extract_path_params(path: &str) -> Vec<String> {
     let re = Regex::new(r"\{([^}]+)\}").unwrap();
     re.captures_iter(path)
@@ -471,6 +615,21 @@ mod tests {
             "delete_site_by_siteId"
         );
         assert_eq!(generate_tool_name("/", HttpMethod::Get), "health_check");
+
+        // Long names are deterministically compacted within MAX_TOOL_NAME_LEN
+        let long_delete = generate_tool_name(
+            "/public-resource/{resourceId}/access-token/{accessTokenId}",
+            HttpMethod::Delete,
+        );
+        assert!(long_delete.len() <= MAX_TOOL_NAME_LEN);
+        assert!(long_delete.starts_with("delete_public_resource_access_token_"));
+        assert_eq!(
+            long_delete,
+            generate_tool_name(
+                "/public-resource/{resourceId}/access-token/{accessTokenId}",
+                HttpMethod::Delete,
+            )
+        );
     }
 
     #[test]
@@ -494,5 +653,105 @@ mod tests {
             url,
             "https://api.pangolin.example.com/v1/org/org123/site/site456"
         );
+    }
+
+    #[test]
+    fn test_parse_nullable_enums_and_openapi31_fields() {
+        let raw = r#"{
+            "openapi": "3.1.0",
+            "info": { "title": "Pangolin API", "version": "1.0.0" },
+            "servers": null,
+            "paths": {
+                "/org/{orgId}/resource": {
+                    "put": {
+                        "description": "Create resource",
+                        "tags": null,
+                        "parameters": [
+                            {
+                                "name": "orgId",
+                                "in": "path",
+                                "required": true,
+                                "schema": {
+                                    "type": ["string", "null"],
+                                    "enum": ["org1", null]
+                                }
+                            }
+                        ],
+                        "requestBody": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "additionalProperties": { "type": "string" },
+                                        "properties": {
+                                            "protocol": {
+                                                "type": ["string", "null"],
+                                                "enum": ["http", "https", null]
+                                            },
+                                            "port": {
+                                                "type": "integer",
+                                                "exclusiveMinimum": 0,
+                                                "enum": [80, 443]
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }"#;
+
+        let spec = SwaggerSpec::from_json(raw).expect("should parse nullable enum & OpenAPI 3.1");
+        let endpoints = spec.extract_endpoints();
+        assert_eq!(endpoints.len(), 1);
+        let body = endpoints[0].request_body.as_ref().unwrap();
+        let proto = body.properties.get("protocol").unwrap();
+        assert!(proto.nullable);
+        assert_eq!(
+            proto.enum_values,
+            Some(vec![serde_json::json!("http"), serde_json::json!("https")])
+        );
+        let port = body.properties.get("port").unwrap();
+        assert_eq!(
+            port.enum_values,
+            Some(vec![serde_json::json!(80), serde_json::json!(443)])
+        );
+    }
+
+    #[test]
+    fn test_path_level_and_implicit_path_parameters() {
+        let raw = r#"{
+            "openapi": "3.0.0",
+            "info": { "title": "Pangolin API", "version": "1.0.0" },
+            "paths": {
+                "/org/{orgId}/logs/ssh/{sshSessionLogId}/commands": {
+                    "parameters": [
+                        {
+                            "name": "orgId",
+                            "in": "path",
+                            "required": true,
+                            "schema": { "type": "string" }
+                        }
+                    ],
+                    "get": {
+                        "description": "Get SSH session commands",
+                        "parameters": []
+                    }
+                }
+            }
+        }"#;
+
+        let spec = SwaggerSpec::from_json(raw).expect("valid spec");
+        let endpoints = spec.extract_endpoints();
+        assert_eq!(endpoints.len(), 1);
+        let names: Vec<&str> = endpoints[0]
+            .path_params
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert!(names.contains(&"orgId"));
+        assert!(names.contains(&"sshSessionLogId"));
     }
 }
